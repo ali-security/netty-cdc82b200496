@@ -545,6 +545,9 @@ static jint netty_unix_socket_accept(JNIEnv* env, jclass clazz, jint fd, jbyteAr
     socklen_t address_len = sizeof(addr);
 
     for (;;) {
+        // Reset the length on every attempt, so a retried accept always sees the full size of the buffer.
+        address_len = sizeof(addr);
+
 #ifdef SOCK_NONBLOCK
         if (accept4) {
             socketFd = accept4(fd, (struct sockaddr*) &addr, &address_len, SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -558,7 +561,8 @@ static jint netty_unix_socket_accept(JNIEnv* env, jclass clazz, jint fd, jbyteAr
         if (socketFd != -1) {
             break;
         }
-        if ((err = errno) != EINTR) {
+        err = errno;
+        if (err != EINTR && err != ECONNABORTED) {
             return -err;
         }
     }
