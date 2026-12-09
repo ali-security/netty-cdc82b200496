@@ -1,0 +1,174 @@
+name: seal-build
+
+# Upstream Netty 4.1.42.Final ships no GitHub Actions CI. This workflow mirrors the
+# release build of netty-transport-native-kqueue: the native kqueue transport only
+# compiles (and its tests only run) on macOS, and the public jars were built with
+# JDK 1.8.0_212 + Maven 3.5.2 (the repo's mvnw pin) on an x86_64 Mac.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+env:
+  # Maven 3.5.2 has no -ntp; silence the per-artifact transfer log instead.
+  MAVEN_OPTS: -Xmx2g -Dorg.slf4j.simpleLogger.log.org.apache.maven.cli.transfer.Slf4jMavenTransferListener=warn
+  SKIP_GATES: >-
+    -Dcheckstyle.skip=true -Dforbiddenapis.skip=true -Danimal.sniffer.skip=true
+    -Djapicmp.skip=true -DskipJapicmp=true -Drevapi.skip=true -Dxml.skip=true
+    -Dmaven.javadoc.skip=true -Dmaven.source.skip=true -Dgpg.skip=true
+
+jobs:
+  build-macos-x86_64:
+    runs-on: macos-15-intel
+    timeout-minutes: 50
+    env:
+      # The public osx-x86_64 jnilib carries LC_BUILD_VERSION minos 10.14; without this the
+      # host SDK (15.x) becomes the deployment target.
+      MACOSX_DEPLOYMENT_TARGET: "10.14"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8u212
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: "8.0.212"
+          architecture: x64
+          cache: maven
+
+      - name: Install native toolchain (hawtjni autogen)
+        run: brew install autoconf automake libtool
+
+      # The tests use netty-tcnative 2.0.26.Final (osx-x86_64), whose jnilib links
+      # /usr/local/opt/openssl/lib/lib{ssl,crypto}.1.0.0.dylib and
+      # /usr/local/opt/apr/libexec/lib/libapr-1.0.dylib (Homebrew paths of the
+      # release era). Homebrew no longer ships OpenSSL 1.0, so build it into that path;
+      # without it the OpenSSL-parameterised SSL tests drop out.
+      - name: Provide OpenSSL 1.0.2 + APR for netty-tcnative
+        run: |
+          brew install apr
+          # Current Homebrew apr keeps the dylib in lib/, the release-era keg had libexec/lib/.
+          ls -l /usr/local/opt/apr/lib/
+          mkdir -p /usr/local/opt/apr/libexec/lib
+          ln -sf /usr/local/opt/apr/lib/libapr-1.0.dylib /usr/local/opt/apr/libexec/lib/libapr-1.0.dylib
+          ls -lL /usr/local/opt/apr/libexec/lib/libapr-1.0.dylib
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://github.com/openssl/openssl/releases/download/OpenSSL_1_0_2u/openssl-1.0.2u.tar.gz
+          tar xzf openssl-1.0.2u.tar.gz
+          cd openssl-1.0.2u
+          ./Configure darwin64-x86_64-cc shared no-ssl2 \
+            --prefix=/usr/local/opt/openssl-1.0.2u --openssldir=/usr/local/opt/openssl-1.0.2u/ssl > build.log 2>&1
+          if ! { make depend && make && make install_sw; } >> build.log 2>&1; then tail -80 build.log; exit 1; fi
+          sudo rm -rf /usr/local/opt/openssl
+          sudo ln -s /usr/local/opt/openssl-1.0.2u /usr/local/opt/openssl
+          ls -l /usr/local/opt/openssl/lib/libssl.1.0.0.dylib /usr/local/opt/openssl/lib/libcrypto.1.0.0.dylib
+          /usr/local/opt/openssl/bin/openssl version
+
+      - name: Build and install (kqueue + reactor dependencies)
+        run: |
+          # -P!not_x86_64: with Maven 3.5.2 the root pom's not_x86_64 profile activates before
+          # os-maven-plugin sets os.detected.arch, blanking tcnative.classifier (native-less tcnative).
+          # The -D flags pin the native code's macOS deployment target to 10.14 (the pom's own
+          # MACOSX_DEPLOYMENT_TARGET args never reach the compiler).
+          NATIVE_FLAGS=(
+            "-P!not_x86_64"
+            "-Dexe.compiler=clang -mmacosx-version-min=10.14"
+            '-Djni.compiler.args.cflags=CFLAGS=-O3 -Werror -fno-omit-frame-pointer -Wunused-variable -fvisibility=hidden -mmacosx-version-min=10.14 -I${unix.common.include.unpacked.dir}'
+            '-Djni.compiler.args.ldflags=LDFLAGS=-mmacosx-version-min=10.14 -Wl,-weak_library,${unix.common.lib.unpacked.dir}/lib${unix.common.lib.name}.a'
+          )
+          ./mvnw -B -e clean install "${NATIVE_FLAGS[@]}" \
+            -pl dev-tools,transport-native-kqueue -am \
+            -DskipTests $SKIP_GATES
+
+      - name: Test
+        timeout-minutes: 30
+        run: |
+          NATIVE_FLAGS=(
+            "-P!not_x86_64"
+            "-Dexe.compiler=clang -mmacosx-version-min=10.14"
+            '-Djni.compiler.args.cflags=CFLAGS=-O3 -Werror -fno-omit-frame-pointer -Wunused-variable -fvisibility=hidden -mmacosx-version-min=10.14 -I${unix.common.include.unpacked.dir}'
+            '-Djni.compiler.args.ldflags=LDFLAGS=-mmacosx-version-min=10.14 -Wl,-weak_library,${unix.common.lib.unpacked.dir}/lib${unix.common.lib.name}.a'
+          )
+          # Hang diagnostics: the suite normally finishes in ~6 min; if it is still
+          # running after 15 min, print thread dumps of every JVM so the stuck test is named.
+          ( sleep 900; while true; do
+              for p in $(jps -q); do echo "=== jstack $p"; jstack "$p"; done
+              sleep 300
+            done ) &
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./mvnw -B -e install "${NATIVE_FLAGS[@]}" -pl transport-native-kqueue \
+              -Dtest=${{ inputs.test-filter }} -DfailIfNoTests=false $SKIP_GATES
+          else
+            # install (not test): kqueue unpacks the reactor's unix-common native
+            # jar in generate-sources, which needs it packaged first (MDEP-98).
+            # rerunFailingTestsCount: the socket testsuite is timing-sensitive on hosted
+            # macOS runners and surefire runs it in random order (runOrder=random).
+            ./mvnw -B -e install "${NATIVE_FLAGS[@]}" \
+              -pl transport-native-unix-common,transport-native-unix-common-tests,transport-native-kqueue \
+              -Dsurefire.rerunFailingTestsCount=2 -Dsurefire.timeout=1500 $SKIP_GATES
+          fi
+
+      - name: Check macOS deployment target of the shipped natives
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/jnicheck"
+          rm -rf "$tmp" && mkdir -p "$tmp"
+          unzip -q -o transport-native-kqueue/target/netty-transport-native-kqueue-4.1.42.Final-osx-x86_64.jar 'META-INF/native/*' -d "$tmp"
+          for f in "$tmp"/META-INF/native/*.jnilib transport-native-kqueue/target/unix-common-lib/META-INF/native/lib/libnetty-unix-common.a; do
+            echo "== $f"
+            otool -l "$f" | awk '/LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX/{show=4} show>0{print; show--}'
+            bad=$(otool -l "$f" | awk '($1=="minos" || ($1=="version" && prev ~ /LC_VERSION_MIN_MACOSX/)) {split($2,v,"."); if (v[1]>10 || (v[1]==10 && v[2]>14)) print $2} $1=="cmd" {prev=$2}')
+            if [ -n "$bad" ]; then echo "deployment target too new in $f: $bad"; exit 1; fi
+          done
+
+      - name: List skipped tests with reasons
+        if: always()
+        run: |
+          # Print every skipped test with its surefire message and the source of the
+          # test method (in the kqueue test class or its netty-testsuite superclass),
+          # since several assumptions carry their reason only in a source comment.
+          python3 - <<'EOF'
+          import glob
+          import re
+          import xml.etree.ElementTree as ET
+          sources = glob.glob('*/src/test/java/**/*.java', recursive=True) + \
+              glob.glob('testsuite/src/main/java/**/*.java', recursive=True)
+          seen = set()
+          total = {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}
+          for report in sorted(glob.glob('transport-native-*/target/surefire-reports/TEST-*.xml')):
+              root = ET.parse(report).getroot()
+              for k in total:
+                  total[k] += int(root.get(k, 0))
+              for tc in root.iter('testcase'):
+                  skipped = tc.find('skipped')
+                  if skipped is None:
+                      continue
+                  cls = tc.get('classname')
+                  name = re.sub(r'\[.*$', '', tc.get('name'))
+                  print('SKIPPED %s#%s: %s' % (cls, tc.get('name'), skipped.get('message')))
+                  if (cls, name) in seen:
+                      continue
+                  seen.add((cls, name))
+                  for src in sources:
+                      lines = open(src).read().splitlines()
+                      for i, line in enumerate(lines):
+                          if re.search(r'public void %s\(\)' % re.escape(name), line) or \
+                                  re.search(r'public void %s\(ServerBootstrap|public void %s\(Bootstrap'
+                                            % (re.escape(name), re.escape(name)), line):
+                              print('  reason in source %s:%d' % (src, i + 1))
+                              for l in lines[i:i + 7]:
+                                  print('    ' + l)
+          print('SUREFIRE TOTAL: tests=%(tests)d failures=%(failures)d errors=%(errors)d skipped=%(skipped)d' % total)
+          EOF
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-transport-native-kqueue-4.1.42.Final
+          if-no-files-found: error
+          path: |
+            transport-native-kqueue/target/netty-transport-native-kqueue-4.1.42.Final.jar
+            transport-native-kqueue/target/netty-transport-native-kqueue-4.1.42.Final-osx-x86_64.jar
