@@ -587,7 +587,10 @@ public abstract class AbstractKQueueStreamChannel extends AbstractKQueueChannel 
                 allocHandle.readComplete();
                 pipeline.fireChannelReadComplete();
                 pipeline.fireExceptionCaught(cause);
-                if (close || cause instanceof IOException) {
+                if (cause instanceof IOException) {
+                    // The connection is broken (for example reset), so there is nothing to half-close.
+                    closeAfterReadFailure();
+                } else if (close) {
                     shutdownInput(false);
                 }
             }
